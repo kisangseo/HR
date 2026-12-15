@@ -1262,8 +1262,14 @@ def sync_uploaded_document_links(cursor, limit: int = 250) -> int:
 
 
 def latest_uploaded_document_links_for_apps(cursor, app_ids: list[int]) -> dict[int, dict[str, str]]:
-    if not app_ids:
-        return {}
+    # Bound the number of SQL parameters even for all-date searches.
+    links = {}
+    for start in range(0, len(app_ids), 500):
+        links.update(_uploaded_links_batch(cursor, app_ids[start:start + 500]))
+    return links
+
+
+def _uploaded_links_batch(cursor, app_ids: list[int]) -> dict[int, dict[str, str]]:
     document_types = tuple(APPLICATION_DOCUMENT_LINK_COLUMNS)
     app_placeholders = ", ".join("?" for _ in app_ids)
     type_placeholders = ", ".join("?" for _ in document_types)
