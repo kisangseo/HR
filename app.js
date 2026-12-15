@@ -18,10 +18,26 @@ const els = {
   undoDeniedSelectedBtn: document.getElementById('undoDeniedSelectedBtn')
 };
 
-const dateRangeState = {
-  from: '',
-  to: ''
-};
+function recentDates() {
+  const today = new Date();
+  const start = new Date(today);
+  start.setDate(start.getDate() - 29);
+  const iso = date => [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0')].join('-');
+  return {from: iso(start), to: iso(today)};
+}
+
+let dateRangeState = recentDates();
+renderDateRangeFilter();
+
+function applyDates(range) {
+  dateRangeState = range;
+  renderDateRangeFilter();
+  loadApplicants();
+}
+
+document.getElementById('recentDatesBtn')?.addEventListener('click', () => applyDates(recentDates()));
+document.getElementById('allDatesBtn')?.addEventListener('click', () => applyDates({from: '', to: ''}));
 
 els.nameFilter.addEventListener('input', loadApplicants);
 els.dateRangeFilter.addEventListener('click', openDatePicker);
@@ -35,12 +51,10 @@ els.undoDeniedSelectedBtn.addEventListener('click', undoDeniedSelectedApplicants
 
 els.clearFiltersBtn.addEventListener('click', () => {
   els.nameFilter.value = '';
-  dateRangeState.from = '';
-  dateRangeState.to = '';
-  renderDateRangeFilter();
+
   els.jobTitleFilter.value = '';
   els.statusFilter.value = '';
-  loadApplicants();
+  applyDates(recentDates());
 });
 
 function openDatePicker() {
@@ -78,7 +92,7 @@ function handleDateSelection() {
 
 function renderDateRangeFilter(awaitingSecond = false) {
   if (!dateRangeState.from && !dateRangeState.to) {
-    els.dateRangeFilter.value = '';
+    els.dateRangeFilter.value = 'All dates';
     return;
   }
   if (awaitingSecond && dateRangeState.from && !dateRangeState.to) {
@@ -101,11 +115,23 @@ async function loadApplicants() {
     status: els.statusFilter.value.trim()
   });
 
-  const response = await fetch(`/api/applicants?${params.toString()}`);
-  const payload = await readJsonResponse(response, 'Failed to load applicants');
-  if (requestId !== state.latestApplicantsRequestId) return;
-  state.applicants = payload.applicants || [];
-  renderTable(state.applicants);
+  state.applicants = [];
+  updateBulkActionUi();
+  els.applicantRows.innerHTML = '<tr><td colspan="10">Loading applicants…</td></tr>';
+  try {
+    const response = await fetch(`/api/applicants?${params.toString()}`);
+    const payload = await readJsonResponse(response, 'Failed to load applicants');
+    if (requestId !== state.latestApplicantsRequestId) return;
+    if (!Array.isArray(payload.applicants)) throw new Error('Missing applicant list');
+    state.applicants = payload.applicants;
+    renderTable(state.applicants);
+  } catch {
+    if (requestId !== state.latestApplicantsRequestId) return;
+    state.applicants = [];
+    state.selectedIds.clear();
+    updateBulkActionUi();
+    els.applicantRows.innerHTML = '<tr><td colspan="10" role="alert">Could not load applicants. Try again or select a shorter date range.</td></tr>';
+  }
 }
 
 function renderTable(applicants) {
