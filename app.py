@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hmac
+import time
 import csv
 import io
 import json
@@ -18,7 +20,7 @@ from datetime import datetime, timezone, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 try:
     import pyodbc
@@ -267,31 +269,28 @@ def copy_url_to_azure_blob(app_id: int, document_type: str, source_url: str, app
 
 
 def build_read_sas_url(blob_url: str) -> str:
-    text = (blob_url or "").strip()
-    if not text or not _is_azure_blob_url(text):
-        return text
-    if not AZURE_STORAGE_ACCOUNT_NAME or not AZURE_STORAGE_ACCOUNT_KEY or generate_blob_sas is None or BlobSasPermissions is None:
-        return text
-    parsed = urlparse(text)
-    path_parts = parsed.path.lstrip("/").split("/", 1)
-    if len(path_parts) != 2:
-        return text
-    container, blob_name = path_parts
-    download_name = os.path.basename(blob_name) or "document.pdf"
-    try:
-        token = generate_blob_sas(
-            account_name=AZURE_STORAGE_ACCOUNT_NAME,
-            container_name=container,
-            blob_name=blob_name,
-            account_key=AZURE_STORAGE_ACCOUNT_KEY,
-            permission=BlobSasPermissions(read=True),
-            expiry=datetime.now(timezone.utc) + timedelta(minutes=AZURE_STORAGE_SAS_TTL_MINUTES),
-            content_disposition=f'attachment; filename="{download_name}"',
-        )
-        return f"{parsed.scheme}://{parsed.netloc}/{container}/{blob_name}?{token}"
-    except Exception:
-        logging.exception("build_read_sas_url failed for blob_url=%s", text)
-        return text
+    if not AZURE_STORAGE_ACCOUNT_NAME or not AZURE_STORAGE_ACCOUNT_KEY:
+        raise RuntimeError("Missing storage configuration")
+    parsed = urlparse(blob_url)
+    container, blob_name = parsed.path.lstrip("/").split("/", 1)
+    blob_name = unquote(blob_name)
+    if (parsed.scheme != "https" or parsed.netloc.lower() != f"{AZURE_STORAGE_ACCOUNT_NAME}.blob.core.windows.net".lower()
+            or container != AZURE_STORAGE_CONTAINER_NAME or not blob_name
+            or any(part in (".", "..") for part in blob_name.split("/"))):
+        raise ValueError("Invalid storage destination")
+    download_name = re.sub(r'[^a-zA-Z0-9._ -]', '_', os.path.basename(blob_name)) or "document.pdf"
+    token = generate_blob_sas(
+        account_name=AZURE_STORAGE_ACCOUNT_NAME,
+        container_name=container,
+        blob_name=blob_name,
+        account_key=AZURE_STORAGE_ACCOUNT_KEY,
+        permission=BlobSasPermissions(read=True),
+        expiry=datetime.now(timezone.utc) + timedelta(minutes=AZURE_STORAGE_SAS_TTL_MINUTES),
+        content_disposition=f'attachment; filename="{download_name}"',
+    )
+    return f"https://{parsed.netloc}/{container}/{quote(blob_name)}?{token}"
+
+
 
 def get_sql_connection():
     if pyodbc is None:
@@ -1675,7 +1674,7 @@ def build_document_links(cognito_pdf_url: Any, cognito_document_link: Any, backg
             return
         if any(item["url"] == text for item in links):
             return
-        links.append({"label": label, "url": build_read_sas_url(text)})
+        links.append({"label": label, "url": text})
 
     add("Initial Application", cognito_document_link)
     add("Background Check Form", background_pdf_url)
@@ -1710,6 +1709,62 @@ def build_document_links_safe(*args: Any) -> list[dict[str, str]]:
 
 def _is_cognito_link(url: Any) -> bool:
     return "cognitoforms.com" in str(url or "").lower()
+
+
+def _current_documents(values, uploaded):
+    # Same column order and uploaded-file precedence on list and download.
+    args = [None]
+    for (kind, _, multiple), value in zip(APPLICANT_DOCUMENT_ROW_SPECS, values):
+        if uploaded.get(kind):
+            value = json.dumps([uploaded[kind]]) if multiple else uploaded[kind]
+        args.append(value)
+    return build_document_links_safe(*args)
+
+
+def _document_tag(app_id, expires, url):
+    if not AZURE_STORAGE_ACCOUNT_KEY:
+        raise RuntimeError("Missing storage key")
+    message = f"hr-document-v1:{app_id}:{expires}:{url}".encode()
+    return hmac.digest(AZURE_STORAGE_ACCOUNT_KEY.encode(), message, "sha256").hex()
+
+
+def _download_links(app_id, documents):
+    # A bounded dashboard reference lasts a shift. Azure SAS lifetime stays short.
+    expires = int(time.time()) + 16 * 3600
+    result = []
+    for doc in documents:
+        tag = _document_tag(app_id, expires, doc["url"])
+        result.append({"label": doc["label"], "url": f"/api/document?id={app_id}&expires={expires}&tag={tag}"})
+    return result
+
+
+def _document_response(query):
+    headers = [("Cache-Control", "private, no-store"), ("Referrer-Policy", "no-referrer"),
+               ("Content-Type", "text/plain; charset=utf-8")]
+    missing = (404, headers, b"Document unavailable. Refresh Job Applicants and try again.")
+    raw_id = query.get("id", [""])[0]
+    expires = query.get("expires", [""])[0]
+    tag = query.get("tag", [""])[0]
+    if not (re.fullmatch(r"[1-9][0-9]{0,9}", raw_id) and re.fullmatch(r"[0-9]{10}", expires)
+            and re.fullmatch(r"[0-9a-f]{64}", tag) and int(expires) > time.time()):
+        return missing
+    app_id = int(raw_id)
+    try:
+        columns = ", ".join(APPLICATION_DOCUMENT_LINK_COLUMNS[k][0] for k, _, _ in APPLICANT_DOCUMENT_ROW_SPECS)
+        with get_sql_connection() as conn:
+            cursor = conn.cursor()
+            row = cursor.execute(f"SELECT {columns} FROM dbo.job_applications WHERE id = ?", app_id).fetchone()
+            if not row:
+                return missing
+            uploaded = latest_uploaded_document_links_for_apps(cursor, [app_id])
+        for doc in _current_documents(row, uploaded.get(app_id, {})):
+            if hmac.compare_digest(tag, _document_tag(app_id, expires, doc["url"])):
+                location = build_read_sas_url(doc["url"])
+                return 302, headers + [("Location", location)], b""
+        return missing
+    except Exception:
+        logging.error("Document download failed for application %d", app_id)
+        return 503, headers, b"Document download temporarily unavailable. Please try again."
 
 
 def query_applicants(filters: dict[str, str]) -> list[dict[str, Any]]:
@@ -1793,29 +1848,8 @@ def query_applicants(filters: dict[str, str]) -> list[dict[str, Any]]:
                 row[0],
                 row[2],
             )
-        uploaded_links = uploaded_links_by_app.get(int(row[0]), {})
-
-        def uploaded_or_existing(document_type: str, existing: Any, as_json_array: bool = False) -> Any:
-            uploaded_url = uploaded_links.get(document_type)
-            if uploaded_url:
-                return json.dumps([uploaded_url]) if as_json_array else uploaded_url
-            return existing
-
-        document_args = (
-            row[9],
-            uploaded_or_existing("initial_application", row[10]),
-            uploaded_or_existing("background_check_form", row[11]),
-            uploaded_or_existing("background_check_document", row[12]),
-            uploaded_or_existing("resume", row[13]),
-            uploaded_or_existing("drivers_license", row[14], True),
-            uploaded_or_existing("dd214", row[15], True),
-            uploaded_or_existing("diploma", row[16], True),
-            uploaded_or_existing("social_security_front", row[17], True),
-            uploaded_or_existing("social_security_back", row[18], True),
-            uploaded_or_existing("credit_report", row[19], True),
-            uploaded_or_existing("birth_certificate", row[20], True),
-            uploaded_or_existing("passport", row[21], True),
-        )
+        app_id = int(row[0])
+        documents = _current_documents(row[10:22], uploaded_links_by_app.get(app_id, {}))
         raw_output.append(
             {
                 "id": row[0],
@@ -1827,9 +1861,7 @@ def query_applicants(filters: dict[str, str]) -> list[dict[str, Any]]:
                 "otherPositions": list(dict.fromkeys(other_clean)),
                 "status": "Denied" if bool(row[23]) else normalize_status_label(row[7]),
                 "source": row[8],
-                "cognitoPdfUrl": row[9],
-                "cognitoDocumentLink": row[10],
-                "documents": build_document_links_safe(*document_args),
+                "documents": _download_links(app_id, documents),
                 "contacted": bool(row[22]) if row[22] is not None else False,
             }
         )
@@ -2217,6 +2249,8 @@ def run_email_ingest(scan_limit: int, source_folder: str = "inbox") -> dict[str,
 def _http_status(code: int) -> str:
     phrases = {
         200: "OK",
+        302: "Found",
+        503: "Service Unavailable",
         400: "Bad Request",
         401: "Unauthorized",
         404: "Not Found",
@@ -2232,6 +2266,7 @@ def _wsgi_json(start_response, payload: Any, code: int = 200):
         _http_status(code),
         [
             ("Content-Type", "application/json"),
+            ("Cache-Control", "private, no-store"),
             ("Content-Length", str(len(body))),
         ],
     )
@@ -2294,6 +2329,10 @@ def app(environ, start_response):
             except Exception as exc:
                 logging.exception("/run-ingest failed source_folder=%s scan_limit=%s", source_folder, scan_limit)
                 return _wsgi_json(start_response, {"error": str(exc)}, 500)
+        if path == "/api/document":
+            code, headers, body = _document_response(query)
+            start_response(_http_status(code), headers)
+            return [body]
         if path == "/api/applicants":
             filters = {
                 "name": (query.get("name") or [""])[0],
@@ -2538,10 +2577,14 @@ def app(environ, start_response):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        self.log_message("%s %s %s %s", self.command, self.path.split("?")[0], code, size)
+
     def _send_json(self, payload: Any, code: int = 200) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -2572,6 +2615,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(STATIC_CSS, "text/css; charset=utf-8")
             return
 
+        if parsed.path == "/api/document":
+            code, headers, body = _document_response(parse_qs(parsed.query))
+            self.send_response(code)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if parsed.path == "/api/applicants":
             query = parse_qs(parsed.query)
             filters = {
